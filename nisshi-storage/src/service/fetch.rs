@@ -126,9 +126,51 @@ impl<G> FetchService<G>
 where
     G: Storage,
 {
+    /// kr: P17. A storage error fails its partition alone, with a Kafka error code, never
+    /// the whole request and its connection: a consumer below the log start must get
+    /// `OFFSET_OUT_OF_RANGE` to apply `auto.offset.reset`, and the other partitions of the
+    /// request their records.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_partition(
+        &self,
+        max_wait: Duration,
+        min_bytes: u32,
+        max_bytes: &mut u32,
+        isolation: IsolationLevel,
+        topic: &str,
+        fetch_partition: &FetchPartition,
+    ) -> Result<PartitionData>
+    where
+        G: Storage,
+    {
+        let budget = *max_bytes;
+
+        match self
+            .fetch_partition_data(
+                max_wait,
+                min_bytes,
+                max_bytes,
+                isolation,
+                topic,
+                fetch_partition,
+            )
+            .await
+        {
+            Ok(partition) => Ok(partition),
+            Err(error) => {
+                // nothing of this partition is returned: give its byte budget back
+                *max_bytes = budget;
+                Ok(error_partition(
+                    fetch_partition.partition,
+                    partition_error_code(&error),
+                ))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip(self,min_bytes,isolation,fetch_partition), fields(partition = fetch_partition.partition))]
-    async fn fetch_partition(
+    async fn fetch_partition_data(
         &self,
         max_wait: Duration,
         min_bytes: u32,
@@ -428,6 +470,34 @@ where
     }
 }
 
+/// kr: P17. The error code of a partition whose storage fetch failed: the code an engine
+/// raised as `Error::Api` (`OFFSET_OUT_OF_RANGE`, `UNKNOWN_TOPIC_OR_PARTITION`,
+/// `NOT_LEADER_OR_FOLLOWER`, `KAFKA_STORAGE_ERROR`...), otherwise `UNKNOWN_SERVER_ERROR`.
+fn partition_error_code(error: &Error) -> ErrorCode {
+    match error {
+        Error::Api(ErrorCode::None) => ErrorCode::UnknownServerError,
+        Error::Api(error_code) => *error_code,
+        _ => ErrorCode::UnknownServerError,
+    }
+}
+
+/// kr: P17. Kafka's answer for a partition in error (`FetchResponse.partitionResponse`):
+/// no records, unknown watermarks and log start.
+fn error_partition(partition_index: i32, error_code: ErrorCode) -> PartitionData {
+    PartitionData::default()
+        .partition_index(partition_index)
+        .error_code(error_code.into())
+        .high_watermark(-1)
+        .last_stable_offset(Some(-1))
+        .log_start_offset(Some(-1))
+        .diverging_epoch(None)
+        .current_leader(None)
+        .snapshot_id(None)
+        .aborted_transactions(Some([].into()))
+        .preferred_read_replica(Some(-1))
+        .records(None)
+}
+
 impl<G, I> Service<I> for FetchService<G>
 where
     G: Storage,
@@ -552,11 +622,12 @@ mod tests {
         describe_cluster_response::DescribeClusterBroker,
         describe_configs_response::DescribeConfigsResult,
         describe_topic_partitions_response::DescribeTopicPartitionsResponseTopic,
-        fetch_request::FetchPartition,
+        fetch_request::{FetchPartition, FetchTopic},
         fetch_response::AbortedTransaction,
         incremental_alter_configs_request::AlterConfigsResource,
         incremental_alter_configs_response::AlterConfigsResourceResponse,
         list_groups_response::ListedGroup,
+        metadata_response::MetadataResponseTopic,
         record::{Record, deflated, inflated},
         txn_offset_commit_response::TxnOffsetCommitResponseTopic,
     };
@@ -602,6 +673,8 @@ mod tests {
         responses: Arc<Mutex<Vec<Vec<deflated::Batch>>>>,
         calls: Arc<Mutex<Vec<(i64, Duration)>>>,
         consume_budget_on_first_call: Option<Duration>,
+        // partitions whose fetch fails with this error, before any scripted response
+        failures: BTreeMap<i32, Error>,
     }
 
     impl Scripted {
@@ -614,13 +687,17 @@ mod tests {
     impl Storage for Scripted {
         async fn fetch(
             &self,
-            _topition: &Topition,
+            topition: &Topition,
             offset: i64,
             _min_bytes: u32,
             _max_bytes: u32,
             _isolation_level: IsolationLevel,
             max_wait: Duration,
         ) -> Result<Vec<deflated::Batch>> {
+            if let Some(error) = self.failures.get(&topition.partition()) {
+                return Err(error.clone());
+            }
+
             let calls = {
                 let mut calls = self.calls.lock()?;
                 calls.push((offset, max_wait));
@@ -732,7 +809,14 @@ mod tests {
         }
 
         async fn metadata(&self, _topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
-            unimplemented!()
+            Ok(MetadataResponse {
+                topics: vec![
+                    MetadataResponseTopic::default()
+                        .name(Some("abc".into()))
+                        .topic_id(Some([0; 16])),
+                ],
+                ..Default::default()
+            })
         }
 
         async fn describe_config(
@@ -931,6 +1015,7 @@ mod tests {
             responses: Arc::new(Mutex::new(responses)),
             calls: Arc::new(Mutex::new(vec![])),
             consume_budget_on_first_call: Some(max_wait),
+            failures: BTreeMap::new(),
         };
 
         let batches = fetch_partition(storage.clone(), max_wait, 1024 * 1024).await?;
@@ -960,6 +1045,7 @@ mod tests {
             responses: Arc::new(Mutex::new(responses)),
             calls: Arc::new(Mutex::new(vec![])),
             consume_budget_on_first_call: None,
+            failures: BTreeMap::new(),
         };
 
         let batches = fetch_partition(storage.clone(), max_wait, 1024 * 1024).await?;
@@ -972,6 +1058,98 @@ mod tests {
                 .into_iter()
                 .map(|(offset, _)| offset)
                 .collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
+    /// kr: P17. The error code of each storage failure, for its partition alone.
+    #[test]
+    fn partition_error_codes() {
+        for (error, expected) in [
+            (
+                Error::Api(ErrorCode::OffsetOutOfRange),
+                ErrorCode::OffsetOutOfRange,
+            ),
+            (
+                Error::Api(ErrorCode::UnknownTopicOrPartition),
+                ErrorCode::UnknownTopicOrPartition,
+            ),
+            (
+                Error::Api(ErrorCode::NotLeaderOrFollower),
+                ErrorCode::NotLeaderOrFollower,
+            ),
+            (
+                Error::Api(ErrorCode::KafkaStorageError),
+                ErrorCode::KafkaStorageError,
+            ),
+            (Error::Api(ErrorCode::None), ErrorCode::UnknownServerError),
+            (Error::Message("boom".into()), ErrorCode::UnknownServerError),
+        ] {
+            assert_eq!(expected, super::partition_error_code(&error), "{error:?}");
+        }
+    }
+
+    /// kr: P17. A partition below the log start gets `OFFSET_OUT_OF_RANGE`, with no
+    /// records and unknown watermarks, and the other partition of the same request its
+    /// records: the request does not fail (that would close the connection).
+    #[tokio::test(start_paused = true)]
+    async fn storage_error_fails_its_partition_alone() -> Result<()> {
+        let storage = Scripted {
+            responses: Arc::new(Mutex::new(vec![vec![batch(5, &[0, 1])?], vec![]])),
+            calls: Arc::new(Mutex::new(vec![])),
+            consume_budget_on_first_call: None,
+            failures: BTreeMap::from([(0, Error::Api(ErrorCode::OffsetOutOfRange))]),
+        };
+
+        let mut max_bytes = 1024 * 1024;
+        let topics = FetchService { storage }
+            .fetch(
+                Duration::from_millis(100),
+                1,
+                &mut max_bytes,
+                IsolationLevel::ReadUncommitted,
+                &[FetchTopic::default()
+                    .topic(Some("abc".into()))
+                    .partitions(Some(vec![
+                        FetchPartition::default()
+                            .partition(0)
+                            .fetch_offset(0)
+                            .partition_max_bytes(1024 * 1024),
+                        FetchPartition::default()
+                            .partition(1)
+                            .fetch_offset(5)
+                            .partition_max_bytes(1024 * 1024),
+                    ]))],
+            )
+            .await?;
+
+        assert_eq!(1, topics.len());
+        let partitions = topics[0].partitions.as_deref().unwrap_or_default();
+        assert_eq!(2, partitions.len());
+
+        assert_eq!(0, partitions[0].partition_index);
+        assert_eq!(
+            i16::from(ErrorCode::OffsetOutOfRange),
+            partitions[0].error_code
+        );
+        assert!(partitions[0].records.is_none());
+        assert_eq!(-1, partitions[0].high_watermark);
+        assert_eq!(Some(-1), partitions[0].log_start_offset);
+
+        assert_eq!(1, partitions[1].partition_index);
+        assert_eq!(i16::from(ErrorCode::None), partitions[1].error_code);
+        assert_eq!(
+            vec![5],
+            partitions[1]
+                .records
+                .as_ref()
+                .map(|frame| frame
+                    .batches
+                    .iter()
+                    .map(|b| b.base_offset)
+                    .collect::<Vec<_>>())
+                .unwrap_or_default()
         );
 
         Ok(())
