@@ -25,7 +25,7 @@ use nisshi_sans_io::{
 };
 use rama::Service;
 use tokio::time::{Duration, Instant};
-use tracing::{debug, error, instrument};
+use tracing::{debug, error, instrument, warn};
 
 use crate::{Error, Result, Storage, Topition};
 
@@ -210,7 +210,7 @@ where
                 )
                 .await
                 .inspect(|r| debug!(?tp, ?offset, ?r))
-                .inspect_err(|error| error!(?tp, ?error))?;
+                .inspect_err(|error| log_storage_error(&tp, error))?;
 
             *max_bytes =
                 u32::try_from(fetched.byte_size()).map(|bytes| max_bytes.saturating_sub(bytes))?;
@@ -248,7 +248,7 @@ where
             .storage
             .offset_stage(&tp)
             .await
-            .inspect_err(|error| error!(?error, ?tp))?;
+            .inspect_err(|error| log_storage_error(&tp, error))?;
 
         Ok(PartitionData::default()
             .partition_index(partition_index)
@@ -471,13 +471,42 @@ where
 }
 
 /// kr: P17. The error code of a partition whose storage fetch failed: the code an engine
-/// raised as `Error::Api` (`OFFSET_OUT_OF_RANGE`, `UNKNOWN_TOPIC_OR_PARTITION`,
-/// `NOT_LEADER_OR_FOLLOWER`, `KAFKA_STORAGE_ERROR`...), otherwise `UNKNOWN_SERVER_ERROR`.
+/// raised as `Error::Api` if Fetch clients handle it, otherwise `UNKNOWN_SERVER_ERROR`.
+///
+/// The Java client (`FetchCollector.handleInitializeErrors`, 3.x and 4.x) throws
+/// `IllegalStateException` out of `poll()` on any other code, which is worse than the closed
+/// connection it would retry.
 fn partition_error_code(error: &Error) -> ErrorCode {
     match error {
-        Error::Api(ErrorCode::None) => ErrorCode::UnknownServerError,
-        Error::Api(error_code) => *error_code,
+        Error::Api(
+            code @ (ErrorCode::NotLeaderOrFollower
+            | ErrorCode::ReplicaNotAvailable
+            | ErrorCode::KafkaStorageError
+            | ErrorCode::FencedLeaderEpoch
+            | ErrorCode::OffsetNotAvailable
+            | ErrorCode::UnknownTopicOrPartition
+            | ErrorCode::UnknownTopicId
+            | ErrorCode::InconsistentTopicId
+            | ErrorCode::OffsetOutOfRange
+            | ErrorCode::TopicAuthorizationFailed
+            | ErrorCode::UnknownLeaderEpoch
+            | ErrorCode::UnknownServerError
+            | ErrorCode::CorruptMessage),
+        ) => *code,
+        Error::Api(code) => {
+            warn!(?code, "storage fetch error code unknown to Fetch clients");
+            ErrorCode::UnknownServerError
+        }
         _ => ErrorCode::UnknownServerError,
+    }
+}
+
+/// kr: P17. An engine's `Error::Api` is an expected answer (below the log start, not the
+/// leader): `debug!`, not one `error!` per Fetch.
+fn log_storage_error(tp: &Topition, error: &Error) {
+    match error {
+        Error::Api(code) => debug!(?tp, ?code),
+        _ => error!(?tp, ?error),
     }
 }
 
@@ -1084,6 +1113,27 @@ mod tests {
                 ErrorCode::KafkaStorageError,
             ),
             (Error::Api(ErrorCode::None), ErrorCode::UnknownServerError),
+            (
+                Error::Api(ErrorCode::FencedLeaderEpoch),
+                ErrorCode::FencedLeaderEpoch,
+            ),
+            (
+                Error::Api(ErrorCode::UnknownTopicId),
+                ErrorCode::UnknownTopicId,
+            ),
+            // unknown to the Java client's FetchCollector: IllegalStateException
+            (
+                Error::Api(ErrorCode::RequestTimedOut),
+                ErrorCode::UnknownServerError,
+            ),
+            (
+                Error::Api(ErrorCode::LeaderNotAvailable),
+                ErrorCode::UnknownServerError,
+            ),
+            (
+                Error::Api(ErrorCode::NotController),
+                ErrorCode::UnknownServerError,
+            ),
             (Error::Message("boom".into()), ErrorCode::UnknownServerError),
         ] {
             assert_eq!(expected, super::partition_error_code(&error), "{error:?}");
